@@ -71,7 +71,7 @@ const S = {
     contract: null, paper: null, subCon: null, unconfirmedUntil: 0,
     rank: [], rankAt: 0, scanning: false, switching: false, want: null, busy: false, cool: 0, lastTick: 0, staleHits: 0,
     stake: Math.max(0.35, Number(ls.get("pw3-stake", 0.35)) || 0.35), dur: Math.min(10, Math.max(5, Number(ls.get("pw3-dur", 5)) || 5)),
-    B: [], bgen: 0, qErr: "", bar: null, barP: null, hlLegacy: false, hlSwap: false, unsup: {}, supOk: {}, strikeUse: {}, lastPL: null, multFix: "", pl: 0, wins: 0, losses: 0, trades: 0, autoTrades: 0, ratio: 1.9, marks: [], hist: [], res: null, zones: [], zN: 0, sigOk: false, sigCool: 0, execMs: null
+    B: [], bgen: 0, qErr: "", bar: null, barP: null, hlCP: false, hlSwap: false, hlToggled: false, armBackoff: 0, barFailUntil: 0, unsup: {}, supOk: {}, strikeUse: {}, lastPL: null, multFix: "", pl: 0, wins: 0, losses: 0, trades: 0, autoTrades: 0, ratio: 1.9, marks: [], hist: [], res: null, zones: [], zN: 0, sigOk: false, sigCool: 0, execMs: null
 };
 const V = { tf: "TICK", span: SPAN.TICK, off: 0, ys: 1, cx: null, ema: true, zones: true, sr: true, st: true };   // chart view
 const D = { tool: "cursor", items: ls.get("pw3-draw", {}), tmp: null };                                           // drawings
@@ -137,15 +137,15 @@ function snapMult() {
     const L = multList(S.sym); if (L.includes(K.mult)) return;
     K.mult = L.reduce((a, b) => (Math.abs(b - K.mult) < Math.abs(a - K.mult) ? b : a)); ls.set("pw3-k", K);
 }
-// Deriv documents Higher/Lower as CALL/PUT + barrier; HIGHER/LOWER names are only the fallback if the server refuses that
-const HLT = () => { const b = S.hlLegacy ? { up: "HIGHER", dn: "LOWER" } : { up: "CALL", dn: "PUT" }; return S.hlSwap ? { up: b.dn, dn: b.up } : b; };
+// Higher/Lower goes out as HIGHER/LOWER + barrier; if Deriv refuses that, the bot switches ONCE to CALL/PUT + barrier (and back) by itself
+const HLT = () => { const b = S.hlCP ? { up: "CALL", dn: "PUT" } : { up: "HIGHER", dn: "LOWER" }; return S.hlSwap ? { up: b.dn, dn: b.up } : b; };
 const decOf = sym => Math.min(DEC[sym] ?? 2, 4);
 const strikeStr = (v, sym = S.sym) => `${v < 0 ? "-" : "+"}${Math.abs(v).toFixed(decOf(sym))}`;
 const hasBarrier = lc => /\b(plus|minus)\b|barrier|than\s+[+-]?\d/i.test(String(lc || ""));   // a real Higher/Lower quote names its barrier; a plain Rise/Fall quote does not
 const ukey = (sym, t = K.type) => `${t}|${sym}`;
 const nearest = (list, v) => list.reduce((a, b) => (Math.abs(b - v) < Math.abs(a - v) ? b : a));
 const barStr = (up, o, sym = S.sym) => strikeStr(up ? o : -o, sym);
-const barKey = () => `${S.sym}|${stake()}|${K.unit}${K.dv}|${K.hl.target}|${S.hlLegacy ? "L" : "H"}${S.hlSwap ? "S" : ""}`;
+const barKey = () => `${S.sym}|${stake()}|${K.unit}${K.dv}|${K.hl.target}|${S.hlCP ? "L" : "H"}${S.hlSwap ? "S" : ""}`;
 const curBar = () => (K.hl.mode === "payout" ? (S.bar && S.bar.key === barKey() ? S.bar.o : null) : num(K.hl.barrier, 0.5));
 // ONE place that builds every proposal, for every contract family
 function quoteReq(side, st, bar, sym = S.sym) {
@@ -165,7 +165,7 @@ function quoteReq(side, st, bar, sym = S.sym) {
 const specKey = () => [S.sym, stake(), S.cur, K.type,
     K.type === "MULT" ? `${K.mult}|${K.tp}|${K.sl}` : `${K.unit}${K.dv}`,
     K.type === "VAN" ? `${S.strikeUse[S.sym] ?? K.van.strike}` : "",
-    K.type === "HL" ? `${K.hl.mode === "manual" ? "m" + K.hl.barrier : "p" + K.hl.target}${S.hlLegacy ? "L" : ""}${S.hlSwap ? "S" : ""}` : K.type === "RF" ? `${K.eq ? 1 : 0}${RF.RISE}` : ""].join("|");
+    K.type === "HL" ? `${K.hl.mode === "manual" ? "m" + K.hl.barrier : "p" + K.hl.target}${S.hlCP ? "L" : ""}${S.hlSwap ? "S" : ""}` : K.type === "RF" ? `${K.eq ? 1 : 0}${RF.RISE}` : ""].join("|");
 
 function log(msg, lvl = "info") {
     console.log(`[PW ${lvl}]`, msg);
@@ -710,7 +710,8 @@ async function solveBar(st) {
         for (let i = 1; i < pts.length; i++) if (T <= pts[i].ratio) { const a = pts[i - 1], b = pts[i], f = b.ratio === a.ratio ? 0 : (T - a.ratio) / (b.ratio - a.ratio); return a.o + f * (b.o - a.o); }
         return null;
     };
-    const p1 = await run([-1.2, -0.5, -0.15, 0.15, 0.5, 1, 1.8, 3.2]);
+    const canary = await run([1]); if (!canary.length) throw new Error(firstErr || "Invalid barrier");
+    const p1 = await run([-1.2, -0.5, -0.15, 0.15, 0.5, 1.8, 3.2]).then(a => [...a, ...canary].sort((x, y) => x.o - y.o));
     let o = interp(p1); if (o === null) throw new Error(firstErr || "no barrier quotes");
     const m1 = o / base, spread = Math.max(0.3, Math.abs(m1)), p2 = await run([-0.12, -0.06, 0.06, 0.12].map(k => m1 + k * spread));
     const o2 = interp([...p1, ...p2].sort((a, b) => a.o - b.o)); if (o2 !== null) o = o2;
@@ -749,7 +750,11 @@ async function symSupports(sym, sigma) {
 }
 function quoteError(e) {
     const msg = String(e.message || "");
-    if (K.type === "HL" && !S.hlLegacy && /contract.?type|not offered|invalid.*(type|contract)/i.test(msg)) { S.hlLegacy = true; S.bar = null; log("Higher/Lower via HIGHER/LOWER names (compat mode).", "warn"); return armSoon(60); }
+    if (K.type === "HL" && !S.hlToggled && /contract.?type|not offered|invalid.*(type|contract)|invalid barrier/i.test(msg)) {
+        S.hlToggled = true; S.hlCP = !S.hlCP; S.bar = null; S.armKey = ""; S.barFailUntil = 0;
+        log(`Higher/Lower: switching to ${S.hlCP ? "CALL/PUT" : "HIGHER/LOWER"} + barrier (previous form was refused).`, "warn"); return armSoon(60);
+    }
+    if (K.type === "VAN" && /duration/i.test(msg)) qErr("Vanilla: this expiry is not offered — use 1 hour or longer");
     if (K.type === "VAN" && /barrier|strike/i.test(msg)) {          // Deriv lists the strikes it accepts → snap to the nearest for THIS market
         const nums = (msg.match(/[+-]\d+(?:\.\d+)?/g) || []).map(Number);
         if (nums.length >= 2) { const cur = S.strikeUse[S.sym] ?? K.van.strike, n = nearest(nums, cur); if (n !== cur) { S.strikeUse[S.sym] = n; log(`Vanilla strike adjusted for ${S.sym} → ${strikeStr(n)}`, "warn"); renderDock(); armSoon(60); return; } }
@@ -762,13 +767,14 @@ function quoteError(e) {
 }
 async function syncArm() {
     if (!canArm()) { if (S.armKey || Object.keys(S.ppSub).length) await disarm(); manualUI(); return; }
+    if (Date.now() < S.armBackoff || (K.type === "HL" && K.hl.mode === "payout" && Date.now() < S.barFailUntil)) return;     // refused option: wait, do not hammer
     const st = stake(), key = specKey();
     if (key === S.armKey) return;
     await disarm();
     S.armKey = key; const g = ++S.pgen; let bar;
     if (K.type === "HL" && K.hl.mode === "payout") {
         manualUI();
-        try { bar = await ensureBar(st); } catch (e) { if (g === S.pgen) { S.armKey = ""; qErr(`Barrier: ${e.message}`); if (S.armFails++ < 3) log(`Barrier solve failed → ${e.message}`, "warn"); quoteError(e); } return; }
+        try { bar = await ensureBar(st); } catch (e) { if (g === S.pgen) { S.armKey = ""; qErr(`Barrier: ${e.message} — try another distance / payout target`); if (S.armFails++ < 2) log(`Barrier solve failed → ${e.message}`, "warn"); if (!S.hlToggled) quoteError(e); else S.barFailUntil = Date.now() + 30000; } return; }
         if (g !== S.pgen) return;
     }
     await Promise.all(["RISE", "FALL"].map(async side => {
@@ -778,7 +784,7 @@ async function syncArm() {
             if (g !== S.pgen) return void (await forget(id));
             S.ppSub[side] = id;
         } catch (e) {
-            if (g === S.pgen) { S.armKey = ""; qErr(e.message); if (S.armFails++ < 3) log(`Quote ${side} unavailable → ${e.message}`, "warn"); quoteError(e); }
+            if (g === S.pgen) { S.armKey = ""; qErr(e.message); if (S.armFails++ < 3) log(`Quote ${side} unavailable → ${e.message}`, "warn"); if (S.armFails >= 3) S.armBackoff = Date.now() + 30000; quoteError(e); }
         }
     }));
     manualUI();
@@ -1288,12 +1294,14 @@ function setStake(v) {
 function manualTrade(dir) { execute(dir, "manual"); }
 
 /* ---------- trade-option dock: tabs + an option row that reshapes itself per contract family ---------- */
-function kSave(structural) { ls.set("pw3-k", K); S.unsup = {}; S.supOk = {}; if (structural) renderDock(); ui(); armSoon(150); reeval(); }
+function kSave(structural) { ls.set("pw3-k", K); S.unsup = {}; S.supOk = {}; S.hlToggled = false; S.armFails = 0; S.armBackoff = 0; S.barFailUntil = 0; if (structural) renderDock(); ui(); armSoon(150); reeval(); }
 function setKind(t) {
     if (t === K.type) return;
     if (inTrade() || S.busy) return void toast("Finish the open trade first.", 2000, "bad");
     K.type = t;
-    if (TIMED_ONLY(t) && K.unit === "t") { K.unit = t === "VAN" ? "h" : "m"; K.dv = 1; }                 // Higher/Lower and vanilla have no tick durations
+    if (TIMED_ONLY(t) && K.unit === "t") { K.unit = t === "VAN" ? "h" : "m"; K.dv = 1; }
+    if (t === "VAN" && durSecs() < 3600) { K.unit = "h"; K.dv = 1; }                 // vanilla refuses short expiries — start at 1 hour
+    S.hlToggled = false; S.armFails = 0; S.armBackoff = 0; S.barFailUntil = 0;                 // Higher/Lower and vanilla have no tick durations
     S.unsup = {}; S.supOk = {}; S.hlSwap = false;
     if (t === "MULT") snapMult();
     S.bar = null; S.qErr = ""; S.ratio = 1.9;
