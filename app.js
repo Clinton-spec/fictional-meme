@@ -58,7 +58,8 @@ const PRESETS = {
     FAST: { req: { t5: 1, t1: 0, cross: 1, srsi: 0, st: 0, zone: 0, vol: 1, chop: 0, x2: 0, zp: 0 }, z5Min: 0.8, z1Min: 0.3, holdMin: 2, crossMin: 0.1, crossWin: 3, maxFlips: 4, volCap: 2.2, volMin: 0.4, zoneRoom: 0.8, srLow: 35, minQ: 0 }
 };
 const SIGKEYS = ["z5Min", "z1Min", "holdMin", "crossMin", "crossWin", "dualWin", "zWin", "maxFlips", "volCap", "volMin", "zoneRoom", "srLow", "minQ"];
-const SG = Object.assign({ preset: "BALANCED", ...clone(PRESETS.BALANCED), auto: false, sound: true, cooldown: 10, maxTrades: 0, takeProfit: 20, maxLoss: -20, minPayout: 1.8, rev: false, trigMode: "ALL", zpMode: "BOTH", dualWin: 10, zWin: 6 }, ls.get("pw3-sg", {}));
+const SG = Object.assign({ preset: "BALANCED", ...clone(PRESETS.BALANCED), auto: false, sound: true, cooldown: 10, maxTrades: 0, takeProfit: 20, maxLoss: -20, minPayout: 1.8, rev: false, trigMode: "ALL", zpMode: "BOTH", dualWin: 10, zWin: 6, learn: "OFF", lMin: 30, lZ: 1 }, ls.get("pw3-sg", {}));
+const RG = Object.assign({ dLoss: 0, dProfit: 0, streak: 6, pause: 15, lossCool: 30, pct: 10 }, ls.get("pw3-rg", {}));
 SG.req = Object.assign({}, PRESETS.BALANCED.req, SG.req); SG.auto = false;      // auto always starts OFF
 
 /* ---------- STATE ---------- */
@@ -89,7 +90,7 @@ const dec = () => DEC[S.sym] ?? 2;
 const wsOpen = () => Boolean(S.ws && S.ws.readyState === WebSocket.OPEN);
 const ready = () => S.authed && wsOpen();
 const inTrade = () => Boolean(S.contract || S.paper);
-const stake = () => Math.max(0.35, round2(S.stake));
+const stake = () => { const b = Math.max(0.35, round2(S.stake)); return RG.pct > 0 && S.bal > 0 ? Math.min(b, Math.max(0.35, Math.floor(S.bal * RG.pct) / 100)) : b; };
 const dur = () => clamp(Math.floor(S.dur), 5, 10);
 const std = a => {
     if (a.length < 2) return 0;
@@ -392,7 +393,7 @@ function dualCross(T, dir, win) {
     return e >= 0 && s >= 0 && T[L].sdir === dir && dir * (T[L].q - T[L].m) > 0 ? { age: Math.max(e, s) } : null;
 }
 /* tfs = seconds per candle of the displayed timeframe (0 = tick chart). Everything below runs on THAT series. */
-function analyze(T, Z, tfs = 0) {
+function analyze(T, Z, tfs = 0, both = false) {
     const n = T.length; if (n < 70) return null;
     const mn = tfs ? 6 : 10, f5 = frameStats(T, Math.max(300, 40 * tfs), mn), f1 = frameStats(T, Math.max(60, 10 * tfs), mn); if (!f5 || !f1) return null;
     const Dl = deltas(T.slice(-130)), sig = std(Dl.slice(-60)); if (!sig) return null;
@@ -443,6 +444,7 @@ function analyze(T, Z, tfs = 0) {
         };
     };
     const a = evalDir(trend), b = evalDir(-trend);
+    if (both) return [a, b];
     return a.ok ? a : b.ok ? b : a;       // an event in either direction can fire; otherwise show the trend side
 }
 
@@ -570,6 +572,7 @@ async function loadMarket(sym, force) {
 }
 function onTick(m) {
     const t = m.tick;
+    if (t && LB.live) labTick(t);
     if (!t || t.symbol !== S.sym) return;
     const q = Number(t.quote), e = Number(t.epoch);
     if (!Number.isFinite(q) || !Number.isFinite(e)) return;
@@ -582,6 +585,7 @@ function onTick(m) {
     if (P.zOn && ++S.zN % 5 === 1) S.zones = findZones(series());
     S.res = analyzeNow();
     if (S.paper) paperTick(q, e);
+    if (SH.length) shadowTick(q, e);
     checkSignal(S.res);
     renderHud(); redraw();
 }
@@ -812,6 +816,7 @@ async function oneShot(dir, st, retry = true) {          // fallback: single quo
 ================================================================ */
 async function execute(dir, src, res) {
     if (S.busy || inTrade() || S.switching || !ready() || !S.sym) return false;
+    const rb = riskBlock(); if (rb) { toast(`Risk guard: ${rb}`, 3500, "bad"); log(`Blocked by risk guard · ${rb}`, "warn"); return false; }
     S.busy = true;
     const t0 = performance.now(), st = stake(), last = S.ticks[S.ticks.length - 1], opt = optSnap();
     manualUI();
@@ -819,6 +824,7 @@ async function execute(dir, src, res) {
     try {
         if (st > S.bal * 0.95 && S.exec === "LIVE") throw new Error("Stake exceeds balance protection.");
         const p = fresh(dir, st) || await oneShot(dir, st);
+        S.ctxNext = mkCtx(res, src); if (S.stake > st + 0.004) log(`Stake capped ${money(S.stake)} → ${money(st)} (max ${RG.pct}% of balance)`, "warn");
         S.pp[dir] = null;                                  // that quote id is consumed — the stream refills it within a second
         if (src === "auto" && !NOPAY(opt.type) && p.ratio < SG.minPayout - 0.005) {
             log(`Payout ${p.ratio.toFixed(2)}x below minimum — skipped.`, "warn");
@@ -856,7 +862,7 @@ async function buy(p, src, opt) {
     const t0 = num(r.buy.start_time) * 1000 || Date.now(), secs = opt.type === "MULT" ? 0 : durSecs(opt);
     S.contract = {
         id, dir: p.dir, opt, src, stake: num(r.buy.buy_price, p.ask), payout: num(r.buy.payout, p.payout), entry: NaN, ee: NaN, profit: 0, ticks: 0, status: "open", done: false,
-        tstart: t0, secs, exp: secs ? t0 + secs * 1000 : NaN, sym: S.sym
+        tstart: t0, secs, exp: secs ? t0 + secs * 1000 : NaN, sym: S.sym, ctx: S.ctxNext
     };
     S.subCon = r.subscription?.id || null;        // contract stream requested inside the BUY itself
     S.ratio = S.contract.payout > 0 ? S.contract.payout / S.contract.stake : 0; S.trades++;
@@ -907,7 +913,8 @@ async function closeTrade() {
 function startPaper(dir, p, src, opt) {
     const ob = opt.type === "HL" ? (curBar() ?? 0.5) : 0;
     const sgT = std(deltas(S.ticks.slice(-300))) || 0.5, ppp = p.ask / Math.max(1e-9, 0.4 * sgT * Math.sqrt(Math.max(1, durSecs(opt) / tickSec())));     // paper-only estimate of vanilla payout-per-point (ATM premium ≈ 0.4σ√T)
-    S.paper = { dir, src, opt, stake: p.ask, payout: p.payout, entry: null, ee: NaN, n: 0, secs: opt.type === "MULT" ? 0 : durSecs(opt), b: dir === "RISE" ? ob : -ob, profit: 0, t0: Date.now(), ppp };
+    S.paper = { dir, src, opt, stake: p.ask, payout: p.payout, entry: null, ee: NaN, n: 0, secs: opt.type === "MULT" ? 0 : durSecs(opt), b: dir === "RISE" ? ob : -ob, profit: 0, t0: Date.now(), ppp, ctx: S.ctxNext, sym: S.sym, minE: LABC.real ? Date.now() + labLag() : 0 };
+    if (LABC.real && S.paper.payout > S.paper.stake) S.paper.payout = round2(S.paper.stake + (S.paper.payout - S.paper.stake) * (1 - Math.random() * 0.03));   // payout slippage
     S.ratio = p.payout > 0 ? p.payout / p.ask : 0; S.trades++;
     log(`PAPER ${sideOf(opt.type, dir)} · ${kLabel()} · stake ${money(p.ask)}${p.payout ? ` · payout ${money(p.payout)}` : ""}`, "trade");
     contractUI(); ui();
@@ -918,7 +925,7 @@ function paperEnd(profit, label) {
 }
 function paperTick(q, e) {
     const p = S.paper; if (!p) return;
-    if (p.entry === null) { p.entry = q; p.ee = e; p.n = 0; contractUI(); return; }      // entry spot = first tick AFTER purchase
+    if (p.entry === null) { if (p.minE && Date.now() < p.minE) return; p.entry = q; p.ee = e; p.n = 0; contractUI(); return; }      // entry spot = first tick after the (simulated) purchase lag      // entry spot = first tick AFTER purchase
     p.n++;
     if (p.opt.type === "MULT") {
         const pr = p.stake * p.opt.mult * (q - p.entry) / p.entry * (p.dir === "RISE" ? 1 : -1), tp = p.opt.tp, sl = p.opt.sl;
@@ -949,15 +956,442 @@ function finish(profit, label, x) {
     if (S.marks.length > 80) S.marks.splice(0, S.marks.length - 80);
     S.hist.unshift({ t: Date.now(), sym: x.sym || S.sym, dir: x.dir, kind, stake: x.stake, profit, src }); if (S.hist.length > 100) S.hist.pop();
     flash(`${won ? "WIN" : lost ? "LOSS" : "FLAT"} ${profit >= 0 ? "+" : ""}${money(profit)}`, won ? "win" : "loss"); beep(won ? 988 : 330);
-    S.cool = Date.now() + Math.max(0, SG.cooldown) * 1000; S.sigOk = false;
+    S.cool = Date.now() + (Math.max(0, SG.cooldown) + (lost ? RG.lossCool : 0)) * 1000; S.sigOk = false;
+    if (x.ctx) jrAdd(x.ctx, won ? 1 : 0, profit, x.stake, S.exec === "LIVE" ? "L" : "P");
     S.busy = false; contractUI(true); ui(); renderTrades(); armSoon();
     if (SG.auto) {
         if (S.pl <= SG.maxLoss) autoOff("SESSION MAX LOSS");
         else if (S.pl >= SG.takeProfit) autoOff("SESSION TAKE PROFIT");
         else if (SG.maxTrades > 0 && S.autoTrades >= SG.maxTrades) autoOff("MAX AUTO TRADES");
     }
+    riskAfter(profit);
     if (AS.on) setTimeout(() => autoSelect("after trade"), 1200);
 }
+/* ================================================================
+   JOURNAL · SHADOW TESTS · DATA GATE · RISK GUARDS   (v3.2)
+   - every closed trade (paper/live) is journaled with its setup
+   - COLLECT: every signal is also shadow-tested (no stake) so data piles up fast
+   - USE DATA: auto entries only fire for setups with a proven edge in the journal
+   - risk guards: daily loss/profit, loss-streak pause, extra cooldown, stake cap
+================================================================ */
+const dayKey = () => new Date().toLocaleDateString("en-CA");
+const DAYB = { d: "", pl: 0, n: 0, consec: 0, haltUntil: 0, why: "" };
+const DAY = Object.assign({}, DAYB, ls.get("pw3-day", {}));
+const dayRoll = () => { if (DAY.d !== dayKey()) { Object.assign(DAY, DAYB, { d: dayKey() }); ls.set("pw3-day", DAY); } };
+const eod = () => { const d = new Date(); d.setHours(23, 59, 59, 999); return d.getTime(); };
+const hhmm = t => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+function riskBlock() {
+    dayRoll();
+    if (Date.now() < DAY.haltUntil) return `${DAY.why} (until ${hhmm(DAY.haltUntil)})`;
+    return "";
+}
+function riskAfter(profit) {                                  // called from finish()
+    dayRoll();
+    DAY.pl = round2(DAY.pl + profit); DAY.n++;
+    if (profit > 0) DAY.consec = 0; else if (profit < 0) DAY.consec++;
+    let why = "", until = 0;
+    if (RG.dLoss > 0 && DAY.pl <= -RG.dLoss) { why = `Daily loss limit ${money(-RG.dLoss)} reached`; until = eod(); }
+    else if (RG.dProfit > 0 && DAY.pl >= RG.dProfit) { why = `Daily profit target ${money(RG.dProfit)} reached`; until = eod(); }
+    else if (RG.streak > 0 && DAY.consec >= RG.streak) { why = `${DAY.consec} losses in a row`; until = Date.now() + Math.max(1, RG.pause) * 60000; DAY.consec = 0; }
+    if (why) {
+        DAY.haltUntil = until; DAY.why = why;
+        log(`RISK GUARD · ${why} — trading paused until ${hhmm(until)}`, "warn"); toast(`Risk guard: ${why}`, 4500, "bad");
+        if (SG.auto) autoOff(why);
+    }
+    ls.set("pw3-day", DAY); renderLearn();
+}
+
+/* ---------- journal ---------- */
+const JR = ls.get("pw3-journal", []);
+let jrT = 0;
+const jrSave = () => { clearTimeout(jrT); jrT = setTimeout(() => ls.set("pw3-journal", JR), 600); };
+const durLabel = () => (K.type === "MULT" ? `x${K.mult}` : `${K.dv}${K.unit}`);
+const bandOf = sc => Object.keys(CATS).find(c => inCat(sc, c)) || "-";
+function mkCtx(res, src) {
+    const r = res || S.res, trig = (r?.trig || []).slice().sort().join("+");
+    const mr = S.rank.find(x => x.sym === S.sym);
+    return { s: S.sym, k: K.type, d: durLabel(), f: V.tf, g: src === "manual" ? "manual" : (trig || "conf"), r: SG.rev ? 1 : 0, q: r?.score ?? 0, m: mr ? bandOf(mr.score) : "-", h: new Date().getHours() };
+}
+function jrAdd(c, win, profit, stk, x) {
+    JR.push({ t: Date.now(), ...c, w: win, roi: stk > 0 ? profit / stk : 0, p: round2(profit), x });
+    if (JR.length > 4000) JR.splice(0, JR.length - 4000);
+    jrSave(); renderLearnSoon();
+}
+const sKey = r => `${r.k}|${r.d}|${r.f}|${r.g}${r.r ? "⇄" : ""}`;
+function agg(rs) {
+    const n = rs.length; if (!n) return { n: 0, w: 0, mean: 0, se: 0, wr: 0, lo: 0 };
+    let w = 0, s = 0; rs.forEach(r => { w += r.w; s += r.roi; });
+    const m = s / n; let v = 0; rs.forEach(r => { v += (r.roi - m) ** 2; });
+    const se = n > 1 ? Math.sqrt(v / (n - 1)) / Math.sqrt(n) : 1;
+    return { n, w, mean: m, se, wr: w / n, lo: m - SG.lZ * se };
+}
+const setupLabel = g => g.split("+").map(t => FACT_LAB[t.replace("⇄", "")] || t).join("+");
+/* the gate: USE DATA only lets an auto entry through when its setup has a proven edge */
+function learnGate(res) {
+    if (SG.learn !== "USE") return { ok: true };
+    const c = mkCtx(res, "auto"), kk = sKey(c);
+    const here = agg(JR.filter(r => r.s === c.s && sKey(r) === kk)), all = agg(JR.filter(r => sKey(r) === kk));
+    const st = here.n >= SG.lMin ? here : all.n >= SG.lMin * 2 ? all : null, where = st === here ? c.s : "all markets";
+    if (!st) return { ok: false, why: `not enough data yet (${here.n} on ${c.s} / ${all.n} overall, need ${SG.lMin})` };
+    const pct = `${Math.round(st.wr * 100)}% wins · ROI ${(st.mean * 100).toFixed(0)}% · ${st.n} trades on ${where}`;
+    return st.lo > 0 ? { ok: true, why: `proven edge — ${pct}` } : { ok: false, why: `no proven edge — ${pct}` };
+}
+/* market order for auto-select */
+function learnOrder(order) {
+    if (LB.run) {
+        const k = order.filter(r => labPick(r.sym)); if (k.length < order.length) log(`Lab: ${order.length - k.length} market(s) skipped — no proven strategy there.`, "info");
+        k.sort((a, b) => labPick(b.sym).lo - labPick(a.sym).lo); const f = order[0];
+        return f && f.sym === S.sym && k.includes(f) ? [f, ...k.filter(x => x !== f)] : k;
+    }
+    if (SG.learn === "OFF" || order.length < 2) return order;
+    const dl = durLabel(), ed = r => agg(JR.filter(x => x.s === r.sym && x.k === K.type && x.d === dl && x.f === V.tf));
+    const info = new Map(order.map(r => [r, ed(r)]));
+    if (SG.learn === "USE") {
+        const keep = order.filter(r => { const a = info.get(r); return !(a.n >= SG.lMin && a.mean < 0); });
+        if (keep.length < order.length) log(`Data: ${order.length - keep.length} market(s) skipped — proven losing for this option.`, "info");
+        return keep.sort((a, b) => info.get(b).lo * (info.get(b).n >= SG.lMin ? 1 : 0) - info.get(a).lo * (info.get(a).n >= SG.lMin ? 1 : 0));
+    }
+    const minN = Math.min(...order.map(r => info.get(r).n)), cur = order.find(r => r.sym === S.sym);
+    const rest = order.filter(r => r !== cur).sort((a, b) => info.get(a).n - info.get(b).n);
+    return cur && info.get(cur).n <= minN + 10 ? [cur, ...rest] : rest.concat(cur ? [cur] : []);
+}
+
+/* ---------- shadow tests (hypothetical trades on every signal — no stake) ---------- */
+const SH = [];
+function shadowAdd(dir, res) {
+    if (SG.learn === "OFF" || !["RF", "HL"].includes(K.type) || SH.length >= 24 || !S.ticks.length) return;
+    const opt = optSnap(), ob = K.type === "HL" ? (curBar() ?? 0.5) : 0;
+    SH.push({ dir, sym: S.sym, ctx: mkCtx(res, "auto"), n: 0, entry: null, ee: 0, ticks: opt.unit === "t" ? opt.dv : 0, secs: durSecs(opt), b: dir === "RISE" ? ob : -ob, ratio: clamp(S.pp[dir]?.ratio || S.ratio || 1.9, 1.05, 3) });
+}
+function shadowTick(q, e) {
+    for (let i = SH.length - 1; i >= 0; i--) {
+        const x = SH[i];
+        if (x.sym !== S.sym) { SH.splice(i, 1); continue; }
+        if (x.entry === null) { x.entry = q; x.ee = e; continue; }
+        x.n++;
+        if (!(x.ticks ? x.n >= x.ticks : e >= x.ee + x.secs)) continue;
+        SH.splice(i, 1);
+        const tie = q === x.entry + x.b, win = !tie && (x.dir === "RISE" ? q > x.entry + x.b : q < x.entry + x.b);
+        jrAdd(x.ctx, win ? 1 : 0, tie ? 0 : win ? x.ratio - 1 : -1, 1, "S");
+    }
+}
+
+/* ---------- panel (injected into the drawer; no HTML changes needed) ---------- */
+let lnT = 0;
+const renderLearnSoon = () => { if (!lnT) lnT = setTimeout(() => { lnT = 0; renderLearn(); }, 800); };
+function buildLearn() {
+    const tabs = $("drTabs"), body = document.querySelector("#drawer .dr-b"); if (!tabs || !body || $("paneLearn")) return;
+    const b = document.createElement("button"); b.dataset.tab = "learn"; b.textContent = "LEARN"; tabs.insertBefore(b, $("drClose"));
+    const pb = document.createElement("button"); pb.dataset.pan = "learn"; pb.title = "Journal, learning and risk guards"; pb.textContent = "◈ DATA"; $("panBtns").appendChild(pb);
+    const p = document.createElement("div"); p.className = "pane"; p.id = "paneLearn";
+    const rg = (k, l, mx, st = 1) => `<label>${l}<input type="number" data-rg="${k}" min="0" max="${mx}" step="${st}"></label>`;
+    p.innerHTML = `
+      <div class="sub">RISK GUARDS</div>
+      <div class="grid2">${rg("dLoss", "Daily loss limit $ (0=off)", 99999)}${rg("dProfit", "Daily profit target $ (0=off)", 99999)}${rg("streak", "Pause after N losses in a row (0=off)", 50)}${rg("pause", "Pause length (min)", 600)}${rg("lossCool", "Extra cooldown after a loss (s)", 600)}${rg("pct", "Max stake % of balance (0=off)", 100, 0.5)}</div>
+      <div class="row"><span class="note" id="rgState" style="flex:1"></span><button id="rgReset" class="btn sm">RESET DAY / RESUME</button></div>
+      <p class="note">Limits count both paper and live trades for today (resets at midnight). When one trips, auto entry stops and new trades are blocked until the time shown — or until you press RESET DAY / RESUME. The stake cap lowers your stake automatically when it is above the % of your balance.</p>
+      <div class="sub">LEARNING</div>
+      <label>Mode<select id="lnMode"><option value="OFF">OFF — just record my trades</option><option value="COLLECT">COLLECT — also shadow-test every signal</option><option value="USE">USE DATA — only auto-trade proven setups</option></select></label>
+      <div class="grid2"><label>Min trades before trusting a setup<input type="number" data-ln="lMin" min="5" max="500" step="5"></label><label>Strictness (0 loose – 2 strict)<input type="number" data-ln="lZ" min="0" max="2" step="0.25"></label></div>
+      <p class="note"><b>COLLECT</b>: every signal is also tested in the background (no stake) on Rise/Fall and Higher/Lower, so the journal fills quickly — best used on PAPER with auto + auto-select on. <b>USE DATA</b>: an auto entry only fires when its setup (option · duration · timeframe · trigger · reverse) has a proven positive return on this market, or across all markets once there is enough data. Unproven signals are still shadow-tested, so they can earn their place. With auto-select, markets proven losing are skipped.</p>
+      <div class="row"><button id="lnExport" class="btn sm">EXPORT DATA</button><button id="lnClear" class="btn sm">CLEAR DATA</button></div>
+      <div id="lnState" class="note"></div><div id="lnTables"></div>`;
+    body.appendChild(p);
+    p.addEventListener("change", ev => {
+        const e = ev.target;
+        if (e.id === "lnMode") { SG.learn = e.value; ls.set("pw3-sg", SG); log(`Learning mode → ${e.value}`, "trade"); toast(`Learning: ${e.value}`, 1800, "ok"); return renderLearn(); }
+        if (e.dataset.rg) { RG[e.dataset.rg] = clamp(num(e.value, 0), num(e.min), num(e.max)); ls.set("pw3-rg", RG); armSoon(200); return renderLearn(); }
+        if (e.dataset.ln) { SG[e.dataset.ln] = clamp(num(e.value, SG[e.dataset.ln]), num(e.min), num(e.max)); ls.set("pw3-sg", SG); return renderLearn(); }
+    });
+    $("rgReset").onclick = () => { Object.assign(DAY, DAYB, { d: dayKey() }); ls.set("pw3-day", DAY); log("Risk guard: day counters reset / trading resumed.", "info"); toast("Risk guards reset", 1800, "ok"); renderLearn(); };
+    $("lnClear").onclick = () => { if (!confirm("Delete all journal data and shadow results?")) return; JR.length = 0; SH.length = 0; ls.set("pw3-journal", JR); renderLearn(); };
+    $("lnExport").onclick = () => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(JR)], { type: "application/json" })); a.download = `PW-journal-${Date.now()}.json`; a.click(); URL.revokeObjectURL(a.href); };
+}
+function renderLearn() {
+    const p = $("paneLearn"); if (!p) return;
+    if (document.activeElement?.closest?.("#paneLearn") !== p || document.activeElement?.tagName !== "INPUT") {
+        p.querySelectorAll("[data-rg]").forEach(e => { e.value = RG[e.dataset.rg]; });
+        p.querySelectorAll("[data-ln]").forEach(e => { e.value = SG[e.dataset.ln]; });
+    }
+    $("lnMode").value = SG.learn;
+    const rb = riskBlock();
+    set("rgState", rb ? `⛔ ${rb}` : `Today: ${money(DAY.pl)} · ${DAY.n} trades · ${DAY.consec} loss streak`);
+    const real = JR.filter(r => r.x !== "S").length;
+    set("lnState", `${JR.length} records (${real} traded · ${JR.length - real} shadow) · ${SH.length} shadow tests running`);
+    if (p.classList.contains("on") === false) return;
+    const grp = (keyf, minN, lim) => { const m = new Map(); JR.forEach(r => { const k = keyf(r); (m.get(k) || m.set(k, []).get(k)).push(r); }); return [...m].map(([k, rs]) => ({ k, ...agg(rs) })).filter(a => a.n >= minN).sort((a, b) => b.lo - a.lo).slice(0, lim); };
+    const verdict = a => (a.n < SG.lMin ? ["…", ""] : a.lo > 0 ? ["✓", "up"] : a.mean < 0 ? ["✕", "dn"] : ["?", ""]);
+    const tbl = (title, rows, lab) => `<div class="sub">${title}</div><div class="tbl"><table><thead><tr><th></th><th>TRADES</th><th>WIN</th><th>ROI</th><th>EDGE</th></tr></thead><tbody>${rows.map(a => { const [v, c] = verdict(a); return `<tr style="cursor:default"><td>${esc(lab(a.k))}</td><td>${a.n}</td><td>${Math.round(a.wr * 100)}%</td><td class="${a.mean > 0 ? "up" : a.mean < 0 ? "dn" : ""}">${(a.mean * 100).toFixed(0)}%</td><td class="${c}">${v}</td></tr>`; }).join("") || `<tr><td colspan="5">no data yet</td></tr>`}</tbody></table></div>`;
+    $("lnTables").innerHTML = tbl("BEST SETUPS (option · duration · timeframe · trigger)", grp(sKey, 3, 10), k => { const [a, b, c, d] = k.split("|"); return `${a} ${b} ${c} ${setupLabel(d)}`; })
+        + tbl("MARKETS", grp(r => r.s, 3, 10), k => k)
+        + tbl("HOUR OF DAY (your clock)", grp(r => r.h, 5, 8), k => `${String(k).padStart(2, "0")}:00`)
+        + `<p class="note">ROI = average profit per $1 staked (shadow tests assume the quoted payout). ✓ = positive after the strictness margin with enough trades · ✕ = losing · … = too little data.</p>`;
+}
+
+/* ================================================================
+   STRATEGY LAB  (v3.3)
+   Replays recent history on all markets, then streams all markets live, and tests EVERY signal combination at once
+   (3 presets × 4 trigger sets × 128 filter subsets × reverse on/off × 2 durations = 6144 strategies, plus a random-entry control).
+   Trades are simulated like real ones: signal → network lag → entry on the first tick after the lag → settle after N ticks,
+   payout slippage and occasional missed fills. Results are compared with the control and with luck, then RUN BEST SETUPS
+   wires the proven strategy of each market into the signal requirements and trades it automatically.
+================================================================ */
+const LAB_PRE = ["SAFE", "BALANCED", "FAST"], LAB_TRG = [["cross"], ["x2"], ["zp"], ["cross", "x2", "zp"]], LAB_CONF = ["t5", "t1", "srsi", "st", "zone", "vol", "chop"], LAB_DUR = [5, 10];
+const NSTR = 3 * 4 * 128 * 2 * 2, NSID = NSTR + 2;
+const sdec = id => { const du = id % 2; let r = (id - du) / 2; const rev = r % 2; r = (r - rev) / 2; const cf = r % 128; r = (r - cf) / 128; const tg = r % 4; return { pre: (r - tg) / 4, tg, cf, rev, du }; };
+const labName = sid => {
+    if (sid >= NSTR) return `RANDOM CONTROL ${LAB_DUR[sid - NSTR]}t`;
+    const d = sdec(sid), cf = LAB_CONF.filter((_, j) => (d.cf >> j) & 1).map(id => FACT_LAB[id]).join("+") || "no filters";
+    return `${LAB_PRE[d.pre]} · ${["EMA", "EMA+ST", "ZONE▸", "ANY EVENT"][d.tg]}${d.rev ? " ⇄" : ""} · ${cf} · ${LAB_DUR[d.du]}t`;
+};
+const LABC = Object.assign({ mins: 120, lag: 400, ratio: 1.9, miss: 3, real: true, minN: 40, z: 1.5, force: false }, ls.get("pw3-lab", {}));
+const LB = { on: false, live: false, phase: "idle", L: {}, hist: {}, fwd: {}, subs: {}, ws: null, t0: 0, tEnd: 0, prog: "", an: ls.get("pw3-labbest", null), tickN: 0, missed: 0, run: false, cur: null, snap: null, timer: 0, rT: 0 };
+const mkStat = () => ({ n: new Float64Array(NSID), w: new Float64Array(NSID), s: new Float64Array(NSID), ss: new Float64Array(NSID) });
+const mkL = () => ({ T: [], Z: [], cnt: 0, prev: new Uint8Array(NSID), busy: new Float64Array(NSID), pend: [] });
+const erf = x => { const s = Math.sign(x); x = Math.abs(x); const t = 1 / (1 + 0.3275911 * x); return s * (1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x)); };
+const Phi = x => 0.5 * (1 + erf(x / Math.SQRT2));
+function labLag() { const b = Math.max(50, num(LABC.lag, 400)); let l = b * (0.7 + Math.random() * 0.6); if (Math.random() < 0.08) l += b; return l; }   // jitter + occasional spike
+
+/* one tick for one market: settle pending simulated trades, then evaluate every strategy */
+function labStep(L, tk, st, sym) {
+    const T = L.T; T.push(tk); calcInd(T, T.length - 1); if (T.length > 1700) T.shift(); L.cnt++;
+    for (let i = L.pend.length - 1; i >= 0; i--) {
+        const g = L.pend[i];
+        if (g.entry === null) { if (tk.e * 1000 >= g.t0 + g.lag) { g.entry = tk.q; g.n = 0; } continue; }   // entry spot = first tick after the lagged purchase
+        if (++g.n < g.dur) continue;
+        L.pend.splice(i, 1);
+        const win = g.dir > 0 ? tk.q > g.entry : tk.q < g.entry, roi = win ? g.r - 1 : -1;                    // ties lose
+        for (const id of g.ids) { st.n[id]++; if (win) st.w[id]++; st.s[id] += roi; st.ss[id] += roi * roi; }
+    }
+    if (T.length < 130) return;
+    if (P.zOn && L.cnt % 5 === 1) L.Z = findZones(T);
+    const tsec = /^1HZ/.test(sym) ? 1 : 2, cd = Math.ceil(Math.max(0, SG.cooldown) / tsec), slice = T.slice(-900), groups = {}, keep = {};
+    SIGKEYS.forEach(k => { keep[k] = SG[k]; });
+    const add = (sid, d, du) => { const k = `${d}|${du}`; (groups[k] || (groups[k] = { dir: d, du, ids: [] })).ids.push(sid); L.busy[sid] = L.cnt + LAB_DUR[du] + 2 + cd; };
+    for (let pre = 0; pre < 3; pre++) {
+        const pr = PRESETS[LAB_PRE[pre]]; SIGKEYS.forEach(k => { if (k in pr) SG[k] = pr[k]; });
+        let r; try { r = analyze(slice, L.Z, 0, true); } finally { SIGKEYS.forEach(k => { SG[k] = keep[k]; }); }
+        if (!r) continue;
+        const ev = r.map(a => { const pm = {}; a.rows.forEach(x => { pm[x.id] = x.pass; }); let cf = 0; LAB_CONF.forEach((id, j) => { if (pm[id]) cf |= 1 << j; }); return { cf, tr: [pm.cross, pm.x2, pm.zp, pm.cross || pm.x2 || pm.zp], dir: a.dir }; });
+        for (let tg = 0; tg < 4; tg++) for (let cf = 0; cf < 128; cf++) {
+            const fa = ev[0].tr[tg] && (ev[0].cf & cf) === cf, fb = !fa && ev[1].tr[tg] && (ev[1].cf & cf) === cf, dir = fa ? ev[0].dir : fb ? ev[1].dir : 0, base = ((pre * 4 + tg) * 128 + cf) * 4;
+            for (let k = 0; k < 4; k++) {
+                const sid = base + k, was = L.prev[sid]; L.prev[sid] = dir ? 1 : 0;
+                if (dir && !was && L.cnt >= L.busy[sid]) add(sid, (k >> 1) ? -dir : dir, k & 1);
+            }
+        }
+    }
+    for (let du = 0; du < 2; du++) { const sid = NSTR + du; if (L.cnt >= L.busy[sid] && Math.random() < 0.06) add(sid, Math.random() < 0.5 ? 1 : -1, du); }   // random-entry control
+    for (const k in groups) {
+        const g = groups[k];
+        if (Math.random() * 100 < LABC.miss) { LB.missed++; continue; }                                         // requote / rejected fill
+        L.pend.push({ dir: g.dir, dur: LAB_DUR[g.du], ids: g.ids, t0: tk.e * 1000, lag: labLag(), r: 1 + (num(LABC.ratio, 1.9) - 1) * (1 - Math.random() * 0.03), entry: null, n: 0 });
+    }
+}
+function labTick(t) {
+    const L = LB.L[t.symbol]; if (!L || !LB.fwd[t.symbol]) return;
+    const q = Number(t.quote), e = Number(t.epoch); if (!Number.isFinite(q) || !Number.isFinite(e)) return;
+    const last = L.T[L.T.length - 1]; if (last && e <= last.e) return;
+    labStep(L, { q, e }, LB.fwd[t.symbol], t.symbol); LB.tickN++;
+}
+async function labSubscribe() {
+    LB.ws = S.ws; LB.subs = {};
+    for (const s of SYMS) {
+        if (!LB.on || !LB.L[s]) continue;
+        try { const r = await sendWS({ ticks: s, subscribe: 1 }, { timeout: 7000, type: `lab ticks ${s}` }); LB.subs[s] = r?.subscription?.id || null; } catch (e) { log(`Lab: ${s} stream failed → ${e.message}`, "warn"); }
+        await sleep(120);
+    }
+}
+async function labBacktest() {
+    LB.phase = "history"; let i = 0, done = 0;
+    const work = async () => {
+        while (i < SYMS.length && LB.on) {
+            const s = SYMS[i++];
+            try {
+                const H = await fetchHistory(s, 2, 5000), L = mkL(), st = LB.hist[s];
+                for (let k = 0; k < H.length && LB.on; k++) { labStep(L, H[k], st, s); if (k % 250 === 249) { LB.prog = `replaying ${s} ${Math.round(k / H.length * 100)}%`; await sleep(0); } }
+                const live = mkL(); live.T = L.T.slice(-1500); LB.L[s] = live;                              // live state starts primed with the last 1500 ticks
+            } catch (e) { log(`Lab: ${s} history failed → ${e.message}`, "warn"); }
+            done++; LB.prog = `history ${done}/${SYMS.length}`; labRender();
+        }
+    };
+    await Promise.all([work(), work(), work()]);
+}
+async function labStart() {
+    if (LB.on) return;
+    if (!ready()) return void toast("Connect first.", 2000, "bad");
+    if (LB.an && !confirm("Start a new lab run? The previous results will be replaced.")) return;
+    LB.on = true; LB.live = false; LB.hist = {}; LB.fwd = {}; LB.L = {}; LB.tickN = 0; LB.missed = 0; LB.t0 = Date.now(); LB.tEnd = 0;
+    SYMS.forEach(s => { LB.hist[s] = mkStat(); LB.fwd[s] = mkStat(); });
+    log(`Lab started · ${SYMS.length} markets · ${NSTR} strategies`, "trade"); labUI();
+    await labBacktest(); if (!LB.on) return;
+    labCompute(); labRender();
+    LB.live = true; LB.phase = "live"; LB.tEnd = LABC.mins > 0 ? Date.now() + LABC.mins * 60000 : 0;
+    log(`Lab: history replayed (${Object.values(LB.hist).reduce((a, h) => a + h.n.reduce((x, y) => x + y, 0), 0)} simulated trades) — now streaming live.`, "info");
+    await labSubscribe();
+    clearInterval(LB.timer); LB.timer = setInterval(labTimer, 1000);
+}
+let labN = 0;
+function labTimer() {
+    if (!LB.on) return clearInterval(LB.timer);
+    if (!ready()) { LB.subs = {}; return; }
+    if (LB.ws !== S.ws && LB.live) { LB.ws = S.ws; labSubscribe(); }                                          // reconnected → resubscribe
+    if (LB.tEnd && Date.now() >= LB.tEnd) return void labStop("time is up");
+    if (++labN % 5 === 0) { labCompute(); labRender(); if (LB.run) labRunTick(); }
+}
+async function labStop(why = "stopped") {
+    if (!LB.on) return; LB.on = false; LB.live = false; clearInterval(LB.timer);
+    const ids = Object.values(LB.subs).filter(Boolean); LB.subs = {}; ids.forEach(forget);
+    LB.phase = "idle"; labCompute(); labSave(); labRender(); labUI();
+    log(`Lab ${why}. ${LB.an?.verdict || ""}`, "trade"); toast(`Lab ${why}`, 2500, "ok");
+}
+
+/* ---------- results ---------- */
+function met(n, w, s, ss) {
+    if (!n) return { n: 0, wr: 0, mean: 0, se: 1, lo: -1 };
+    const m = s / n, v = n > 1 ? Math.max(0, (ss / n - m * m) * n / (n - 1)) : 1, se = Math.max(0.02, Math.sqrt(v / n));
+    return { n, wr: w / n, mean: m, se, lo: m - LABC.z * se };
+}
+const labStatus = (h, f, nMin) => (f.n >= nMin && f.lo > 0 ? (h.n >= nMin / 2 && h.mean > 0 ? "OK" : "FWD") : f.n >= nMin && f.mean < 0 ? "BAD" : h.n >= nMin && h.lo > 0 ? "CAND" : "…");
+const labPri = { OK: 3, FWD: 2, CAND: 1, "…": 0, BAD: -1 };
+function labCompute() {
+    const nMin = LABC.minN, nS = Math.max(15, Math.round(nMin / 2));
+    const PF = mkStat(), PH = mkStat(), add = (A, B) => { for (let i = 0; i < NSID; i++) { A.n[i] += B.n[i]; A.w[i] += B.w[i]; A.s[i] += B.s[i]; A.ss[i] += B.ss[i]; } };
+    SYMS.forEach(s => { if (LB.fwd[s]) { add(PF, LB.fwd[s]); add(PH, LB.hist[s]); } });
+    const mf = (A, i) => met(A.n[i], A.w[i], A.s[i], A.ss[i]);
+    const best = {}, rows = [];
+    SYMS.forEach(s => {
+        if (!LB.fwd[s]) return; let b = null;
+        for (let i = 0; i < NSTR; i++) {
+            const f = mf(LB.fwd[s], i), h = mf(LB.hist[s], i); if (!f.n && h.n < nS) continue;
+            const stt = labStatus(h, f, nS), pr = labPri[stt], key = f.n >= nS ? f.lo : h.lo - 5;
+            if (!b || pr > b.pr || (pr === b.pr && key > b.key)) b = { sid: i, status: stt, pr, key, f, h };
+        }
+        if (b) best[s] = { sid: b.sid, status: b.status, n: b.f.n, wr: b.f.wr, roi: b.f.mean, lo: b.f.lo, hn: b.h.n, hroi: b.h.mean };
+    });
+    let g = null, proven = 0, luck = 0, elig = 0;
+    const ctlN = PF.n[NSTR] + PF.n[NSTR + 1], ctlS = PF.s[NSTR] + PF.s[NSTR + 1];
+    const m0 = ctlN >= 50 ? ctlS / ctlN : 0.5 * (LABC.ratio - 1) - 0.5, dims = {};
+    const dm = (k, f) => { const d = dims[k] || (dims[k] = { n: 0, s: 0, w: 0 }); d.n += f.n; d.s += f.mean * f.n; d.w += f.wr * f.n; };
+    for (let i = 0; i < NSTR; i++) {
+        const f = mf(PF, i), h = mf(PH, i); if (!f.n && h.n < nMin) continue;
+        const stt = labStatus(h, f, nMin), pr = labPri[stt], key = f.n >= nMin ? f.lo : h.lo - 5;
+        if (f.n >= nMin) {
+            elig++; if (stt === "OK") proven++;
+            if (h.n >= nMin / 2) luck += (1 - Phi(LABC.z + Math.abs(m0) / (0.97 / Math.sqrt(f.n)))) * (1 - Phi(Math.abs(m0) / (0.97 / Math.sqrt(h.n))));
+        }
+        if (!g || pr > g.pr || (pr === g.pr && key > g.key)) g = { sid: i, status: stt, pr, key, f, h };
+        if (f.n) { const d = sdec(i); dm(`pre:${LAB_PRE[d.pre]}`, f); dm(`trg:${d.tg}`, f); dm(`rev:${d.rev}`, f); dm(`dur:${LAB_DUR[d.du]}`, f); LAB_CONF.forEach((id, j) => dm(`cf:${id}:${(d.cf >> j) & 1}`, f)); }
+        rows.push({ sid: i, status: stt, pr, key, f, h });
+    }
+    rows.sort((a, b) => b.pr - a.pr || b.key - a.key);
+    const beats = proven > 0 && proven > luck * 1.5 + 1;
+    const verdict = !elig ? "Not enough live data yet." : proven === 0 ? `No strategy beats chance yet (${elig} tested with enough trades).` : beats ? `${proven} strategies beat chance (luck alone would give ≈${luck.toFixed(1)}).` : `${proven} strategies look proven, but ≈${luck.toFixed(1)} would be pure luck — treat as noise.`;
+    LB.an = { at: Date.now(), best, global: g && g.pr >= 1 ? { sid: g.sid, status: g.status, n: g.f.n, wr: g.f.wr, roi: g.f.mean, lo: g.f.lo, hn: g.h.n, hroi: g.h.mean } : null, beats, proven, luck, elig, verdict, m0,
+        ctl: { n: ctlN, roi: ctlN ? ctlS / ctlN : 0 }, top: rows.slice(0, 12), dims, simF: PF.n.reduce((a, b) => a + b, 0), simH: PH.n.reduce((a, b) => a + b, 0) };
+}
+function labSave() {
+    if (!LB.an) return;
+    const { at, best, global, beats, proven, luck, verdict, ctl } = LB.an; ls.set("pw3-labbest", { at, best, global, beats, proven, luck, verdict, ctl });
+}
+/* the strategy to use on a market (null = none proven → stay out) */
+function labPick(sym) {
+    const a = LB.an; if (!a || !a.best) return null;
+    if (!a.beats && !LABC.force) return null;
+    const ok = x => x && (x.status === "OK" || (LABC.force && ["FWD", "CAND"].includes(x.status)));
+    const p = ok(a.best[sym]) ? a.best[sym] : ok(a.global) ? a.global : null;
+    return p ? { ...p, lo: p.lo ?? p.roi } : null;
+}
+function labApply(sid) {
+    const d = sdec(sid), pr = PRESETS[LAB_PRE[d.pre]];
+    SIGKEYS.forEach(k => { if (k in pr) SG[k] = pr[k]; }); SG.minQ = 0;
+    const req = {}; Object.keys(SG.req).forEach(k => { req[k] = 0; });
+    (d.tg === 3 ? TRIGS : LAB_TRG[d.tg]).forEach(t => { req[t] = 1; }); LAB_CONF.forEach((id, j) => { if ((d.cf >> j) & 1) req[id] = 1; });
+    SG.req = req; SG.trigMode = d.tg === 3 ? "ANY" : "ALL"; SG.rev = Boolean(d.rev); SG.preset = "CUSTOM";
+    K.type = "RF"; K.unit = "t"; K.dv = LAB_DUR[d.du];
+    ls.set("pw3-sg", SG); syncPSig(); kSave(true);
+}
+function labApplyFor(sym) {
+    const pk = labPick(sym); if (!pk) return false;
+    if (LB.cur === pk.sid && K.type === "RF") return true;
+    if (inTrade() || S.busy) return LB.cur === pk.sid;
+    labApply(pk.sid); LB.cur = pk.sid;
+    log(`Lab · ${sym} → ${labName(pk.sid)} (${pk.n} live trades · ${Math.round(pk.wr * 100)}% wins · ROI ${(pk.roi * 100).toFixed(0)}%)`, "trade");
+    return true;
+}
+function labRunTick() { if (LB.run && S.sym && !inTrade()) labApplyFor(S.sym); }
+function labRun(on) {
+    if (on === LB.run) return;
+    if (on) {
+        if (!LB.an) { toast("Run the lab first.", 2200, "bad"); labUI(); return; }
+        if (!LB.an.beats && !LABC.force) { toast("Nothing beats chance yet — staying out. (You can override in the lab settings.)", 4000, "bad"); log(`Run best setups refused · ${LB.an.verdict}`, "warn"); labUI(); return; }
+        LB.snap = { SG: JSON.parse(JSON.stringify(SG)), K: JSON.parse(JSON.stringify(K)), auto: SG.auto, as: AS.on };
+        LB.run = true; LB.cur = null; log("RUN BEST SETUPS on — auto entry + auto-select, strategy chosen per market.", "trade");
+        labApplyFor(S.sym || "");
+        if (!AS.on) setAS(true); if (!SG.auto) setAuto(true);
+        if (!SG.auto) return labRun(false);                                                                // real-account confirmation declined
+    } else {
+        LB.run = false; const s = LB.snap; LB.snap = null;
+        if (s) { Object.assign(SG, s.SG, { auto: SG.auto }); Object.assign(K, s.K); ls.set("pw3-sg", SG); syncPSig(); kSave(true); if (SG.auto && !s.auto) setAuto(false); if (AS.on && !s.as) setAS(false); }
+        log("Run best setups off — your previous settings are back.", "info");
+    }
+    labUI();
+}
+
+/* ---------- panel ---------- */
+const labUI = () => { const g = $("labGo"); if (!g) return; g.disabled = LB.on; $("labStop").disabled = !LB.on; $("labRun").checked = LB.run; };
+function buildLab() {
+    const tabs = $("drTabs"), body = document.querySelector("#drawer .dr-b"); if (!tabs || !body || $("paneLab")) return;
+    const b = document.createElement("button"); b.dataset.tab = "lab"; b.textContent = "LAB"; tabs.insertBefore(b, $("drClose"));
+    const pb = document.createElement("button"); pb.dataset.pan = "lab"; pb.title = "Strategy lab — test every strategy, run the best"; pb.textContent = "⚗ LAB"; $("panBtns").appendChild(pb);
+    const p = document.createElement("div"); p.className = "pane"; p.id = "paneLab";
+    const nf2 = (k, l, mn, mx, st) => `<label>${l}<input type="number" data-lab="${k}" min="${mn}" max="${mx}" step="${st}"></label>`;
+    p.innerHTML = `<div class="sub">STRATEGY LAB</div>
+      <p class="note">Replays the last ~5000 ticks of all ${SYMS.length} markets, then streams them live and tests <b>${NSTR} strategy combinations at once</b> (3 presets · 4 trigger sets · every filter subset · reverse on/off · 5t / 10t) plus a random-entry control. Trades are simulated with lag, entry on the next tick, payout slippage and missed fills. It tests with your current threshold settings, on the tick chart, Rise/Fall.</p>
+      <div class="grid2">${nf2("mins", "Live test length (min, 0 = until stopped)", 0, 2880, 10)}${nf2("lag", "Simulated lag (ms)", 50, 3000, 50)}${nf2("ratio", "Payout ×", 1.2, 2.5, 0.01)}${nf2("miss", "Missed fills %", 0, 30, 0.5)}${nf2("minN", "Min trades to trust a result", 10, 500, 10)}${nf2("z", "Strictness (0 loose – 3 strict)", 0, 3, 0.25)}</div>
+      <label class="switch"><input type="checkbox" data-lab="real"><span></span> Realistic PAPER fills (lag + slippage in paper mode too)</label>
+      <label class="switch"><input type="checkbox" data-lab="force"><span></span> Let RUN BEST trade top candidates even if nothing beats chance</label>
+      <div class="row"><button id="labGo" class="btn pri" style="flex:1">START LAB</button><button id="labStop" class="btn" disabled>STOP</button></div>
+      <label class="switch"><input type="checkbox" id="labRun"><span></span> RUN BEST SETUPS — auto-select markets, use each market's proven strategy</label>
+      <div id="labState" class="note"></div><div id="labOut"></div>`;
+    body.appendChild(p);
+    p.addEventListener("change", ev => {
+        const e = ev.target;
+        if (e.id === "labRun") return labRun(e.checked);
+        const k = e.dataset.lab; if (!k) return;
+        LABC[k] = e.type === "checkbox" ? e.checked : clamp(num(e.value, LABC[k]), num(e.min, -1e9), num(e.max, 1e9)); ls.set("pw3-lab", LABC);
+        if (LB.on || LB.an) { labCompute(); labRender(); }
+    });
+    $("labGo").onclick = labStart; $("labStop").onclick = () => labStop("stopped");
+    p.querySelectorAll("[data-lab]").forEach(e => { if (e.type === "checkbox") e.checked = Boolean(LABC[e.dataset.lab]); else e.value = LABC[e.dataset.lab]; });
+    labUI(); labRender();
+}
+function labRender() {
+    const p = $("paneLab"); if (!p) return;
+    const mins = LB.tEnd ? Math.max(0, Math.ceil((LB.tEnd - Date.now()) / 60000)) : 0;
+    set("labState", LB.on ? (LB.phase === "history" ? `Replaying history · ${LB.prog}` : `Live · ${LB.tickN} ticks · ${LB.tEnd ? `${mins} min left` : "until stopped"} · ${LB.an ? LB.an.simF : 0} live trades simulated`) : LB.an ? `Last run ${new Date(LB.an.at).toLocaleString()} · ${LB.an.verdict}` : "No lab run yet.");
+    if (!p.classList.contains("on")) return;
+    const a = LB.an; if (!a) { $("labOut").innerHTML = ""; return; }
+    const pc = v => `${(v * 100).toFixed(0)}%`, stl = { OK: ["✓ CONFIRMED", "up"], FWD: ["✓ live only", "up"], CAND: ["◔ candidate", ""], BAD: ["✕", "dn"], "…": ["…", ""] };
+    const cell = (v, c = "") => `<td class="${c}">${esc(v)}</td>`;
+    let h = `<div class="sub">VERDICT</div><p class="note"><b>${esc(a.verdict)}</b><br>Random-entry control: ${a.ctl ? `${a.ctl.n} trades · ROI ${pc(a.ctl.roi || 0)}` : "—"} (the house edge a coin-flip pays). ${a.simH ? `History: ${a.simH} simulated trades.` : ""}</p>`;
+    if (a.top) {
+        h += `<div class="sub">TOP STRATEGIES (all markets pooled)</div><div class="tbl"><table><thead><tr><th>STRATEGY</th><th>LIVE N</th><th>WIN</th><th>ROI</th><th>HIST</th><th></th></tr></thead><tbody>`
+            + a.top.map(r => { const [t, c] = stl[r.status]; return `<tr style="cursor:default">${cell(labName(r.sid))}${cell(r.f.n)}${cell(pc(r.f.wr))}${cell(pc(r.f.mean), r.f.mean > 0 ? "up" : "dn")}${cell(r.h.n ? pc(r.h.mean) : "—", r.h.mean > 0 ? "up" : "dn")}${cell(t, c)}</tr>`; }).join("") + `</tbody></table></div>`;
+    }
+    h += `<div class="sub">BEST STRATEGY PER MARKET</div><div class="tbl"><table><thead><tr><th>MARKET</th><th>STRATEGY</th><th>N</th><th>WIN</th><th>ROI</th><th></th></tr></thead><tbody>`
+        + SYMS.map(s => { const b = a.best?.[s]; if (!b) return `<tr style="cursor:default">${cell(s)}<td colspan="5">no data</td></tr>`; const [t, c] = stl[b.status]; return `<tr style="cursor:default">${cell(s)}${cell(labName(b.sid))}${cell(b.n)}${cell(pc(b.wr))}${cell(pc(b.roi), b.roi > 0 ? "up" : "dn")}${cell(t, c)}</tr>`; }).join("") + `</tbody></table></div>`;
+    if (a.dims && Object.keys(a.dims).length) {
+        const D = k => { const d = a.dims[k]; return d && d.n ? d.s / d.n : null; }, f = v => (v === null ? "—" : pc(v)), cl = v => (v === null ? "" : v > 0 ? "up" : "dn");
+        const dr = (lab, w, wo) => `<tr style="cursor:default">${cell(lab)}${cell(f(w), cl(w))}${cell(wo === undefined ? "" : f(wo), wo === undefined ? "" : cl(wo))}${cell(wo === undefined || w === null || wo === null ? "" : `${w - wo >= 0 ? "+" : ""}${((w - wo) * 100).toFixed(0)}`, w !== null && wo !== null && w - wo > 0 ? "up" : "dn")}</tr>`;
+        h += `<div class="sub">WHAT WORKS TOGETHER (live ROI, pooled)</div><div class="tbl"><table><thead><tr><th></th><th>WITH</th><th>WITHOUT</th><th>LIFT</th></tr></thead><tbody>`
+            + LAB_CONF.map(id => dr(`Filter ${FACT_LAB[id]}`, D(`cf:${id}:1`), D(`cf:${id}:0`))).join("") + dr("Reverse signals", D("rev:1"), D("rev:0")) + dr("10-tick vs 5-tick", D("dur:10"), D("dur:5"))
+            + ["EMA", "EMA+ST", "ZONE▸", "ANY EVENT"].map((n, i) => dr(`Trigger ${n}`, D(`trg:${i}`))).join("") + LAB_PRE.map(n => dr(`Preset ${n}`, D(`pre:${n}`))).join("") + `</tbody></table></div>`;
+    }
+    h += `<p class="note">ROI = average profit per $1 staked. CONFIRMED = positive in the history replay AND positive (after the strictness margin) over enough live trades. With thousands of strategies some always look good by luck — the verdict compares the number that look proven with what luck alone would produce. RUN BEST SETUPS only trades CONFIRMED strategies, and stays out when a market has none.</p>`;
+    $("labOut").innerHTML = h;
+}
+
 function resetSession() {
     if (inTrade()) return void log("Cannot reset during an open trade.", "warn");
     Object.assign(S, { pl: 0, wins: 0, losses: 0, trades: 0, autoTrades: 0, hist: [], lastPL: null });
@@ -980,7 +1414,17 @@ function checkSignal(res) {
     beep(dir === "RISE" ? 880 : 660);
     toast(`${sideOf(K.type, sig)} signal${SG.rev ? ` ⇄ ${sideOf(K.type, dir)}` : ""} · Q ${res.score}`, 2400, dir === "RISE" ? "ok" : "bad");
     log(`SIGNAL ${sideOf(K.type, sig)}${SG.rev ? ` → REVERSED → ${sideOf(K.type, dir)}` : ""} · ${S.sym} · ${V.tf} · Q ${res.score}${why}`, "trade");
-    if (SG.auto && ready() && !inTrade() && !S.busy && !S.switching && Date.now() > S.cool) execute(dir, "auto", res);
+    if (SG.auto && ready() && !inTrade() && !S.busy && !S.switching && Date.now() > S.cool) {
+        if (LB.run) {
+            const b4 = LB.cur;
+            if (!labApplyFor(S.sym)) { log(`Lab: no proven strategy on ${S.sym} — signal skipped.`, "info"); return; }
+            if (LB.cur !== b4) return;                                         // strategy just switched; the next signal uses it
+        }
+        const g = learnGate(res);
+        if (g.ok) { if (g.why) log(`Data gate · ${g.why}`, "info"); execute(dir, "auto", res); return; }
+        log(`Skipped by data gate · ${g.why}`, "info");
+    }
+    shadowAdd(dir, res);
 }
 function setAuto(on) {
     if (on && S.exec === "LIVE" && S.acctType === "real" && !confirm(`AUTO ENTRY on a REAL account with LIVE execution (${kLabel()}): signals will place real trades. Enable?`)) { syncPSig(); return; }
@@ -1015,14 +1459,15 @@ async function autoSelect(reason) {
     try {
         await scan(`auto-select · ${reason}`);
         if (!AS.on || inTrade() || S.busy) return;
-        const band = S.rank.filter(r => inCat(r.score, AS.cat)), cur = band.find(r => r.sym === S.sym);
-        const order = reason === "timer" && cur ? [cur, ...band.filter(x => x !== cur)] : band; let pick = null;
+        const band = LB.run ? S.rank.slice() : S.rank.filter(r => inCat(r.score, AS.cat)), cur = band.find(r => r.sym === S.sym);
+        const order = learnOrder(reason === "timer" && cur ? [cur, ...band.filter(x => x !== cur)] : band); let pick = null;
         for (const r of order) {                      // only markets that really offer the selected option
             if (!AS.on || inTrade() || S.busy) return;
             if (await symSupports(r.sym, r.sigma)) { pick = r; break; }
             log(`Auto-select: ${r.sym} skipped — ${kLabel().split(" · ")[0]} not offered there.`, "warn");
         }
         if (!AS.on || inTrade() || S.busy) return;
+        if (LB.run && pick) labApplyFor(pick.sym);
         if (!pick) { log(`Auto-select: no market in ${CATS[AS.cat][0]} right now.`, "warn"); set("asState", "none in band"); }
         else if (pick.sym !== S.sym) {
             log(`Auto-select → ${pick.sym} (score ${pick.score}, ${CATS[AS.cat][0]})`, "trade");
@@ -1416,9 +1861,11 @@ function openDrawer(tab) {
     if (!d.hidden && cur === tab) { d.hidden = true; }
     else { d.hidden = false; d.dataset.tab = tab; }
     document.querySelectorAll("#drTabs [data-tab]").forEach(b => b.classList.toggle("on", !d.hidden && b.dataset.tab === tab));
-    document.querySelectorAll(".pane").forEach(p => p.classList.toggle("on", !d.hidden && p.id === `pane${{ ind: "Ind", sig: "Sig", log: "Log", trades: "Trades" }[tab]}`));
+    document.querySelectorAll(".pane").forEach(p => p.classList.toggle("on", !d.hidden && p.id === `pane${{ ind: "Ind", sig: "Sig", log: "Log", trades: "Trades", learn: "Learn", lab: "Lab" }[tab]}`));
     document.querySelectorAll("#panBtns [data-pan]").forEach(b => b.classList.toggle("on", !d.hidden && b.dataset.pan === tab));
     if (!d.hidden) $("rankP").hidden = true;
+    if (tab === "learn") renderLearn();
+    if (tab === "lab") labRender();
     setTimeout(redraw, 30);
 }
 function buildMeter() {
@@ -1705,7 +2152,7 @@ function toggleFS(force) {
 function wire() {
     const on = (id, fn, ev = "click") => $(id)?.addEventListener(ev, fn);
     renderDock(); syncAS();
-    buildMeter(); buildPanes();
+    buildMeter(); buildPanes(); buildLearn(); buildLab(); dayRoll(); renderLearn();
     // login / account
     on("liGo", oauthLogin); on("logoutBtn", logout);
     on("liCopy", () => { try { navigator.clipboard.writeText(redirectUri()); loginMsg("Redirect URL copied.", true); } catch { loginMsg("Copy failed — select the URL manually."); } });
