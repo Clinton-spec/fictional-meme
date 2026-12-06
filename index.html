@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#060b16">
 <title>PSYCHIC WINNER — Manual Pro</title>
-   <meta name="deriv-site-verification" content="bbb6e0325ef9b2d78f2baba74d6dec44167183888dcc24fdb10828fadf6bf448">
+<meta name="deriv-site-verification" content="bbb6e0325ef9b2d78f2baba74d6dec44167183888dcc24fdb10828fadf6bf448">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -14,8 +14,9 @@
 <header class="top">
   <div class="brand">
     <div class="logo">PW</div>
-    <div><div class="brand-name">PSYCHIC WINNER</div><div class="brand-sub">MANUAL PRO · RISE/FALL · CALL/PUT · HIGHER/LOWER · MULTIPLIER · <span id="ver">v3.1</span></div></div>
+    <div><div class="brand-name">PSYCHIC WINNER</div><div class="brand-sub">MANUAL PRO · RISE/FALL · CALL/PUT · HIGHER/LOWER · MULTIPLIER · <span id="ver">v4.0</span></div></div>
   </div>
+  <div class="watch" id="watchBar" title="Watcher status — tap to manage rules"></div>
   <button id="logoutBtn" class="ghost" hidden>LOG OUT</button>
 </header>
 
@@ -28,7 +29,7 @@
     </button>
     <div class="grp" id="tfBtns">
       <button data-tf="TICK" class="on">TICK</button><button data-tf="5S">5s</button><button data-tf="15S">15s</button>
-      <button data-tf="30S">30s</button><button data-tf="1M">1m</button><button data-tf="5M">5m</button>
+      <button data-tf="30S">30s</button><button data-tf="1M">1m</button><button data-tf="5M">5m</button><button data-tf="15M">15m</button><button data-tf="20M">20m</button><button data-tf="30M">30m</button><button data-tf="1H">1h</button><button data-tf="4H">4h</button>
     </div>
     <span class="tfnote" id="tfNote" title="Indicators and signals follow the chart timeframe you view">signals: ticks</span>
     <div class="grp" id="indBtns">
@@ -51,6 +52,14 @@
     <div class="grp" id="execBtns"><button id="paperBtn" class="on" title="Simulated trades">PAPER</button><button id="liveBtn" title="Real contracts on the selected account">LIVE</button></div>
     <button id="fsBtn" class="fsb" title="Full screen (M)">⛶ FULL</button>
   </div>
+
+  <!-- ===== command bar: type a rule in plain words ===== -->
+  <div class="cmdbar">
+    <span class="cm-ic">⌘</span>
+    <input id="cmdIn" type="text" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="when price enters demand zone and crosses ema buy higher payout 2.5x 5m   ( press / )">
+    <button id="cmdAdd" class="btn sm pri" title="Arm this rule">ARM</button><button id="cmdTest" class="btn sm" title="Test on history first">TEST</button><button id="cmdHelp" class="btn sm" title="Language guide">?</button>
+  </div>
+  <div class="cmd-hint" id="cmdHint"></div>
 
   <!-- ===== chart stage ===== -->
   <div class="stage" id="stage">
@@ -81,6 +90,7 @@
     <div class="tcard" id="tradeCard" hidden>
       <div class="tc-h"><b id="tcSide">—</b><span id="tcN">0 / 5</span><b id="tcPL">—</b></div>
       <div class="bar"><i id="tcBar"></i></div>
+      <div class="tc-g" id="tcGuard"></div>
       <button id="tcClose" class="btn sm full" hidden>CLOSE TRADE NOW</button>
     </div>
 
